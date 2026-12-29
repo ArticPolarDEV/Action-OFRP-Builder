@@ -41,6 +41,14 @@ on:
         description: 'BUILD_TARGET'
         required: true
         default: 'boot'
+      STOCK_BOOT_B_PATH:
+        description: 'Caminho do boot_b.bin dentro da device tree (ou deixe vazio se usar URL)'
+        required: false
+        default: 'prebuilt/boot_b.bin'
+      STOCK_BOOT_B_URL:
+        description: 'URL direta para baixar o boot_b.bin (opcional, tem prioridade sobre o path)'
+        required: false
+        default: ''
 
 jobs:
   build:
@@ -56,46 +64,46 @@ jobs:
         uses: rokibhasansagar/slimhub_actions@main
 
       - name: Initialize workspace
+        id: pwd
         run: |
           mkdir workspace
           cd workspace
           echo "workspace-folder=$(pwd)" >> $GITHUB_OUTPUT
-        id: pwd
 
       - name: Prepare the build environment
+        working-directory: ${{ steps.pwd.outputs.workspace-folder }}
         run: |
           sudo apt update
-          sudo apt install git aria2 python-is-python3 -y
+          sudo apt install git aria2 python-is-python3 unzip curl -y
           git clone https://gitlab.com/OrangeFox/misc/scripts
           cd scripts
           sudo bash setup/android_build_env.sh
           sed -i 's/cd -/cd ../g' setup/install_android_sdk.sh
           sudo bash setup/install_android_sdk.sh
-        working-directory: ${{ steps.pwd.outputs.workspace-folder }}
 
       - name: Sync OrangeFox sources and minimal manifest
+        working-directory: ${{ steps.pwd.outputs.workspace-folder }}
         run: |
           cd ${{ steps.pwd.outputs.workspace-folder }}
           git clone ${{ github.event.inputs.SYNC_URL }}
           cd sync
           chmod 777 orangefox_sync.sh
           ./orangefox_sync.sh --branch ${{ github.event.inputs.MANIFEST_BRANCH }} --path ${{ steps.pwd.outputs.workspace-folder }}/fox_${{ github.event.inputs.MANIFEST_BRANCH }}
-        working-directory: ${{ steps.pwd.outputs.workspace-folder }}
 
       - name: Clone device tree
+        working-directory: ${{ steps.pwd.outputs.workspace-folder }}
         run: |
           cd ${{ steps.pwd.outputs.workspace-folder }}/fox_${{ github.event.inputs.MANIFEST_BRANCH }}
           git clone ${{ github.event.inputs.DEVICE_TREE_URL }} -b ${{ github.event.inputs.DEVICE_TREE_BRANCH }} ./${{ github.event.inputs.DEVICE_PATH }}
-        working-directory: ${{ steps.pwd.outputs.workspace-folder }}
 
       - name: Clone common tree
         if: |
           github.event.inputs.COMMON_TREE_URL != ''
           && github.event.inputs.COMMON_PATH != ''
+        working-directory: ${{ steps.pwd.outputs.workspace-folder }}
         run: |
           cd ${{ steps.pwd.outputs.workspace-folder }}/fox_${{ github.event.inputs.MANIFEST_BRANCH }}
           git clone ${{ github.event.inputs.COMMON_TREE_URL }} -b ${{ github.event.inputs.DEVICE_TREE_BRANCH }} ./${{ github.event.inputs.COMMON_PATH }}
-        working-directory: ${{ steps.pwd.outputs.workspace-folder }}
 
       - name: Set Swap Space
         uses: pierotofy/set-swap-space@master
@@ -103,6 +111,7 @@ jobs:
           swap-size-gb: 12
 
       - name: Building recovery
+        working-directory: ${{ steps.pwd.outputs.workspace-folder }}
         run: |
           cd ${{ steps.pwd.outputs.workspace-folder }}/fox_${{ github.event.inputs.MANIFEST_BRANCH }}
           set +e
@@ -110,7 +119,76 @@ jobs:
           export ALLOW_MISSING_DEPENDENCIES=true
           set -e
           lunch ${{ github.event.inputs.MAKEFILE_NAME }}-userdebug && make clean && mka adbd ${{ github.event.inputs.BUILD_TARGET }}image -j$(nproc --all)
+
+      - name: Merge OrangeFox ramdisk into stock boot_b (Slot B unificado)
         working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+        run: |
+          set -euo pipefail
+          FOX_DIR="${{ steps.pwd.outputs.workspace-folder }}/fox_${{ github.event.inputs.MANIFEST_BRANCH }}"
+          OUT_DIR="${FOX_DIR}/out/target/product/${{ github.event.inputs.DEVICE_NAME }}"
+          MERGE_DIR="${{ steps.pwd.outputs.workspace-folder }}/merge_b"
+          STOCK_B="${MERGE_DIR}/boot_b.bin"
+          OFOX_IMG="${OUT_DIR}/boot.img"
+          UNIFIED_IMG="${OUT_DIR}/boot-orangefox-slot_b-unificado.img"
+
+          rm -rf "${MERGE_DIR}"
+          mkdir -p "${MERGE_DIR}/b" "${MERGE_DIR}/ofox"
+
+          # 1. Obter o boot_b.bin stock (URL tem prioridade; senão usa o caminho na device tree)
+          if [ -n "${{ github.event.inputs.STOCK_BOOT_B_URL }}" ]; then
+            echo "Baixando boot_b.bin da URL..."
+            curl -L -o "${STOCK_B}" "${{ github.event.inputs.STOCK_BOOT_B_URL }}"
+          else
+            DT_BOOT_B="${FOX_DIR}/${{ github.event.inputs.DEVICE_PATH }}/${{ github.event.inputs.STOCK_BOOT_B_PATH }}"
+            if [ ! -f "${DT_BOOT_B}" ]; then
+              echo "::error::boot_b.bin não encontrado em ${DT_BOOT_B}. Suba o arquivo ou informe STOCK_BOOT_B_URL."
+              exit 1
+            fi
+            cp "${DT_BOOT_B}" "${STOCK_B}"
+          fi
+
+          # 2. Baixar magiskboot x86_64 do release oficial mais recente do Magisk
+          MAGISK_URL=$(curl -s https://api.github.com/repos/topjohnwu/Magisk/releases/latest \
+            | grep -oE '"browser_download_url":\s*"[^"]*Magisk-v[^"]*\.apk"' \
+            | head -n 1 \
+            | cut -d'"' -f4)
+          echo "Baixando magiskboot de: ${MAGISK_URL}"
+          curl -L -o "${MERGE_DIR}/magisk.apk" "${MAGISK_URL}"
+          unzip -j "${MERGE_DIR}/magisk.apk" "lib/x86_64/libmagiskboot.so" -d "${MERGE_DIR}"
+          mv "${MERGE_DIR}/libmagiskboot.so" "${MERGE_DIR}/magiskboot"
+          chmod +x "${MERGE_DIR}/magiskboot"
+          MAGISKBOOT="${MERGE_DIR}/magiskboot"
+
+          # 3. Desempacotar boot_b.bin stock e extrair o system/bin/init de 2.00 MB
+          cp "${STOCK_B}" "${MERGE_DIR}/b/boot.img"
+          (
+            cd "${MERGE_DIR}/b"
+            "${MAGISKBOOT}" unpack boot.img
+            "${MAGISKBOOT}" cpio ramdisk.cpio "extract system/bin/init init_android"
+          )
+
+          # 4. Desempacotar o OrangeFox compilado e injetar o init do Android
+          cp "${OFOX_IMG}" "${MERGE_DIR}/ofox/boot.img"
+          (
+            cd "${MERGE_DIR}/ofox"
+            "${MAGISKBOOT}" unpack boot.img
+            "${MAGISKBOOT}" cpio ramdisk.cpio "add 0755 system/bin/init ../b/init_android"
+          )
+
+          # 5. Reempacotar mantendo kernel, dtb, OS_PATCH_LEVEL e CMDLINE do boot_b stock
+          cp "${MERGE_DIR}/ofox/ramdisk.cpio" "${MERGE_DIR}/b/ramdisk.cpio"
+          (
+            cd "${MERGE_DIR}/b"
+            "${MAGISKBOOT}" repack boot.img "${UNIFIED_IMG}"
+          )
+
+          # 6. Validar o teto físico de 32 MiB (33554432 bytes)
+          SIZE=$(stat -c%s "${UNIFIED_IMG}")
+          echo "Tamanho final de boot-orangefox-slot_b-unificado.img: ${SIZE} bytes"
+          if [ "${SIZE}" -gt 33554432 ]; then
+            echo "::error::A imagem unificada passou de 32 MiB (${SIZE} > 33554432 bytes)!"
+            exit 1
+          fi
 
       - name: Check the output directory before uploading
         run: |
@@ -131,5 +209,6 @@ jobs:
             Device: ${{ github.event.inputs.DEVICE_NAME }}
             Device tree & Branch: ${{ github.event.inputs.DEVICE_TREE_URL }} - ${{ github.event.inputs.DEVICE_TREE_BRANCH }}
             Target: ${{ github.event.inputs.BUILD_TARGET }}
+            Merged Slot B: boot-orangefox-slot_b-unificado.img
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
