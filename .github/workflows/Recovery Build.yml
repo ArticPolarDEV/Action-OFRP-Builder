@@ -102,6 +102,25 @@ jobs:
         with:
           swap-size-gb: 12
 
+      - name: Remover magiskboot do ramdisk
+        working-directory: ${{ steps.pwd.outputs.workspace-folder }}/fox_${{ github.event.inputs.MANIFEST_BRANCH }}
+        run: |
+          # 1. Remove o magiskboot no callback do OrangeFox antes de gerar o ramdisk-recovery.img
+          CALLBACK="${{ github.event.inputs.DEVICE_PATH }}/fox_callback.sh"
+          if [ -f "$CALLBACK" ]; then
+            echo 'rm -f "$TARGET_RECOVERY_ROOT_OUT/sbin/magiskboot" "$TARGET_RECOVERY_ROOT_OUT/system/bin/magiskboot"' >> "$CALLBACK"
+            chmod +x "$CALLBACK"
+            echo "Regra adicionada em $CALLBACK"
+          fi
+
+          # 2. Também bloqueia a cópia/backup no script do OrangeFox, caso ele seja reinjetado
+          OFOX_SH="vendor/recovery/OrangeFox_A12.sh"
+          if [ -f "$OFOX_SH" ]; then
+            sed -i '/Backing up .*magiskboot/a rm -f "$TARGET_RECOVERY_ROOT_OUT/sbin/magiskboot" "$TARGET_RECOVERY_ROOT_OUT/system/bin/magiskboot"' "$OFOX_SH"
+            sed -i '/Building the recovery image/i rm -f "$TARGET_RECOVERY_ROOT_OUT/sbin/magiskboot" "$TARGET_RECOVERY_ROOT_OUT/system/bin/magiskboot"' "$OFOX_SH"
+            echo "Patch aplicado em $OFOX_SH"
+          fi
+
       - name: Building recovery
         run: |
           cd ${{ steps.pwd.outputs.workspace-folder }}/fox_${{ github.event.inputs.MANIFEST_BRANCH }}
